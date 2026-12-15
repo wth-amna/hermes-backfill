@@ -10,7 +10,7 @@ import datetime as _dt
 import json
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from . import engine
 from .engine import BackfillError
@@ -180,20 +180,18 @@ def _cmd_import(args: argparse.Namespace) -> int:
             return 1
 
     first_import = _live_since(provider) is None
-    result = engine.ImportResult()
-    with engine.ProviderWarnings(provider) as warnings:
-        manager = engine.open_manager(provider, session_id="backfill")
-        if first_import:  # from now on the provider sees new sessions live
+    first_started = False
+
+    def start() -> None:
+        nonlocal first_started
+        if first_import and not first_started:
             _CTX.state.set(engine.LIVE_KEY_PREFIX + provider, started)
-        try:
-            def progress(n: int, total: int, s: engine.SessionPlan) -> None:
-                print(f"  [{n}/{total}] {s.session_id}  {_day(s.started_at)}  {len(s.turns)} turns", flush=True)
-            result = engine.run_import(plan, manager, _mark_done(provider), progress=progress, warnings=warnings)
-        finally:
-            before_shutdown = len(warnings.records)
-            manager.shutdown_all()
-            # a shutdown message that reports nothing lost ("abandoning 0 pending ...") is not a loss
-            lost = [m for m in warnings.since(before_shutdown) if not re.search(r"\b0 pending\b", m)]
+            first_started = True
+
+    def progress(n: int, total: int, s: engine.SessionPlan) -> None:
+        print(f"  [{n}/{total}] {s.session_id}  {_day(s.started_at)}  {len(s.turns)} turns", flush=True)
+
+    result, lost = _run_standard(plan, start, progress)
     if lost and result.unconfirmed:
         # the provider dropped queued writes while shutting down: sessions it never confirmed are not trusted
         rolled_back = result.unconfirmed
@@ -210,6 +208,20 @@ def _cmd_import(args: argparse.Namespace) -> int:
         print("Stopped early: " + result.reason)
         return 1
     return 0
+
+
+def _run_standard(plan: engine.Plan, start: Callable[[], None],
+                  progress: Callable[[int, int, engine.SessionPlan], None]) -> tuple[engine.ImportResult, list[str]]:
+    mark_done = _mark_done(plan.provider)
+    if plan.provider == "hindsight":
+        from . import hindsight_writer
+        return hindsight_writer.run(plan, start, mark_done, progress), []
+    with engine.import_manager(plan.provider) as (manager, warnings):
+        start()
+        result = engine.run_import(plan, manager, mark_done, progress=progress, warnings=warnings)
+    # A shutdown message reporting nothing lost ("abandoning 0 pending ...") is not a loss.
+    lost = [m for m in warnings.shutdown if not re.search(r"\b0 pending\b", m)]
+    return result, lost
 
 
 def _status_text() -> str:

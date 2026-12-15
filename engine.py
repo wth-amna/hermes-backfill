@@ -8,6 +8,7 @@ or renamed internal shows up as a clear error instead of a broken plugin.
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -245,9 +246,30 @@ def open_manager(provider_name: str, session_id: str) -> Any:
     if not any(p.name == provider_name for p in manager.providers):
         raise BackfillError(f"Hermes refused to register provider '{provider_name}'. See agent.log.")
     # agent_context="primary": providers skip writes for cron/subagent/flush contexts.
-    manager.initialize_all(session_id, platform="cli", hermes_home=str(get_hermes_home()),
-                           agent_context="primary")
+    kwargs = dict(platform="cli", hermes_home=str(get_hermes_home()), agent_context="primary")
+    if provider_name == "hindsight" and session_id == "backfill":
+        from . import hindsight_support
+        try:
+            hindsight_support.initialize(manager, provider, session_id, **kwargs)
+        except BaseException:
+            manager.shutdown_all()
+            raise
+    else:
+        manager.initialize_all(session_id, **kwargs)
     return manager
+
+
+@contextmanager
+def import_manager(provider: str):
+    """Own one import manager through shutdown, including failures while writing a checkpoint."""
+    with ProviderWarnings(provider) as warnings:
+        manager = open_manager(provider, session_id="backfill")
+        try:
+            yield manager, warnings
+        finally:
+            start = len(warnings.records)
+            manager.shutdown_all()
+            warnings.shutdown = warnings.since(start)
 
 
 # ── provider problems ────────────────────────────────────────────────────────
@@ -270,8 +292,11 @@ class ProviderWarnings:
     def __init__(self, provider_name: str):
         import logging
         self.records: list[str] = []
+        self.shutdown: list[str] = []
         key = provider_name.lower().replace("-", "_")
         watcher = self
+        if key == "hindsight":
+            from .hindsight_writer import is_notice
 
         class _Handler(logging.Handler):
             def emit(self, record: logging.LogRecord) -> None:
@@ -281,7 +306,11 @@ class ProviderWarnings:
                         message = record.getMessage()
                     except Exception:  # noqa: BLE001
                         message = str(record.msg)
-                    if not RETRY_PATTERN.search(message):  # the provider retries it itself: not a loss
+                    if key == "hindsight":
+                        if not is_notice(record, message):
+                            # Provider exceptions can include request or response bodies.
+                            watcher.records.append("Hindsight reported a problem. Check the bank before retrying.")
+                    elif not RETRY_PATTERN.search(message):
                         watcher.records.append(message)
 
         self._handler = _Handler(level=logging.WARNING)

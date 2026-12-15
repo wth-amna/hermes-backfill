@@ -1,10 +1,15 @@
-"""Offline tests for the import engine (no Hermes needed): python backfill/tests/test_engine.py"""
+"""Offline tests for the import engine (no Hermes needed): python tests/test_engine.py"""
+import importlib.util
 import logging
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-from backfill import engine  # noqa: E402
+root = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("backfill", root / "__init__.py")
+backfill = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = backfill
+spec.loader.exec_module(backfill)
+engine = backfill.engine
 
 
 class FakeManager:
@@ -55,6 +60,7 @@ def test_retry_warnings_are_not_failures():
     with engine.ProviderWarnings("fake") as w:
         logging.getLogger("_hermes_user_memory.fake__source_1").warning(
             "Fake retain failed (attempt 1), will resend it with the next retain: timeout")
+        assert not w.records
         engine.run_import(plan_of("a"), FakeManager(), lambda s: marked.append(s.session_id), warnings=w)
     assert marked == ["a"]
 
@@ -63,8 +69,34 @@ def test_unrelated_warnings_are_ignored():
     marked = []
     with engine.ProviderWarnings("fake") as w:
         logging.getLogger("hermes_cli.plugins").warning("some other plugin failed to load")
+        assert not w.records
         engine.run_import(plan_of("a"), FakeManager(), lambda s: marked.append(s.session_id), warnings=w)
     assert marked == ["a"]
+
+
+def test_only_hindsight_append_probe_warning_is_exempt():
+    notice = "Hindsight API reports version None. Falling back to per-process document_id"
+    logger = logging.getLogger("_hermes_user_memory.hindsight__source_1")
+
+    def _check_api_supports_update_mode_append():
+        logger.warning(notice)
+        logger.error(notice)
+        logger.warning("Another warning from the version probe")
+        logging.getLogger("agent.memory_manager").warning(notice)
+
+    with engine.ProviderWarnings("hindsight") as warnings:
+        _check_api_supports_update_mode_append()
+        logger.warning(notice)  # identical text from a different operation
+    assert len(warnings.records) == 4
+    assert all(notice not in record for record in warnings.records)
+
+
+def test_retry_filter_keeps_original_behavior_for_other_providers():
+    with engine.ProviderWarnings("fake") as warnings:
+        logging.getLogger("fake").error("Connection failed, retrying")
+        logging.getLogger("agent.memory_manager").warning("will retry")
+        logging.getLogger("fake").error("storage unavailable")
+    assert warnings.records == ["storage unavailable"]
 
 
 class QueuedProvider:

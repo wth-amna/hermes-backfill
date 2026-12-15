@@ -28,10 +28,10 @@ Hermes already moves your **settings** when a provider changes from a built-in t
 1. Reads your past sessions from Hermes's own session database, read-only.
 2. Loads the memory provider that is active in your `config.yaml`.
 3. Replays each past conversation into it, turn by turn, through the same path a live chat uses.
-4. Remembers which sessions it has imported, so running it again never imports a session twice.
+4. Records completed sessions so a later run can skip them.
 5. Optionally measures recall before and after, so you can see the difference as a number.
 
-It works with any memory provider that follows the standard Hermes `MemoryProvider` interface: Hindsight, Honcho, Mem0, Mnemosyne, Holographic, Supermemory and the rest of the catalog. It needs no provider-specific code.
+Backfill replays turns through the standard Hermes `MemoryProvider` interface. For providers such as Hindsight that queue their own writes, it also checks for unfinished work before saving progress.
 
 ## How it works
 
@@ -111,7 +111,7 @@ Writing questions uses your Hermes model through Backfill's own model slot, `aux
 - **No double imports.** Imported session IDs are recorded in Backfill's own plugin state. Re-running skips them.
 - **Each exchange is sent once.** Backfill keeps a short fingerprint (a 16-character hash, not the text) of every turn it sends. A turn seen again, such as the copied history at the start of a `/branch` or a turn already imported in an earlier run, is skipped.
 - **Resumable.** If a run stops partway through, the next run continues where it left off.
-- **A session counts as imported only when the provider confirms it.** Backfill waits for Hermes's write queue and, for providers that keep their own queue (Hindsight), for that queue too. It also watches the provider's warnings while it imports. If the provider reports a failure while handling a session, Backfill stops before marking it. If the provider drops queued writes while shutting down ("abandoning 12 pending retain(s)"), Backfill un-marks that run, so the next run sends those sessions again. A provider that accepts writes it cannot store therefore never leaves history silently missing.
+- **Checkpoints.** Backfill waits for Hermes to flush writes and checks the provider's queue and warnings where available. A shutdown loss rolls back unconfirmed sessions from this run. For Hindsight, Backfill checks acknowledgements from each write bank before saving a session. See [Known limits](#known-limits) before retrying.
 - **Live sessions are not sent twice.** Backfill records when its first import into a provider started. Sessions that began after that ran with the provider active, so the provider already saw them, and later runs skip them.
 - **Stop the gateway first.** If the Hermes gateway is running, it may be writing to the same memory store, so Backfill refuses to start and tells you to stop it. Two writers never clash. A plain `hermes chat` also starts a gateway in the background, which exits after about 10 idle minutes; `hermes gateway stop` ends it at once.
 - **Provider hints.** The dry run warns about settings that would make an import do nothing, recall poorly or cost money. For Holographic it checks `auto_extract` (off means nothing is learned) and search by meaning (off means imported facts are found only by matching words), and prints the exact commands.
@@ -129,6 +129,8 @@ The dry run tells you how many turns will be sent, so you can try `--limit` on a
 
 ## Known limits
 
+- **Hindsight writes.** Each original session gets its own Hermes manager and writer. This adds startup cost and prevents a session switch from resending the last document on servers without append support. Backfill uses the provider’s normal hooks, observes its return values on that instance, and requires a successful acknowledgement for every batch and bank. An asynchronous write also requires a matching completed operation from the provider’s status API. This uses private hooks tested with Hermes 0.23.1, Hindsight provider 1.2.4 and client 1.3.1.
+- **Hindsight retries.** The writer can retry a timeout, including during shutdown. Backfill counts a confirmed synchronous shutdown retry and stops before the next session. Missing or negative acknowledgements, unresolved operations and asynchronous shutdown retries leave the session unmarked. Check the bank before replaying it. A timeout can hide a committed write, and the provider can already have stored some turns or written to one of several banks.
 - **Dates.** The Hermes memory interface does not carry a timestamp per turn, so imported memories are stored as of the import date, not the original conversation date. Providers that reason about time (for example "what did I say last month") may misplace them.
 - **Duplicates with the same provider.** If the active provider was already running during some of your past sessions, importing those sessions again creates duplicates. Use `--until` with the date you switched.
 - **Built-in memory files are not changed.** `MEMORY.md` and `USER.md` stay as they are. Backfill only writes to the external provider.
@@ -143,6 +145,16 @@ The dry run tells you how many turns will be sent, so you can try `--limit` on a
 - **Not yet tested:** cloud providers (Mem0, Honcho, Supermemory), a full Hindsight import, and running on macOS or Windows. The code passed Hermes's own Windows check (`scripts/check-windows-footguns.py`), and Hermes sets the console to UTF-8 on every platform.
 
 ## Tested
+
+Run `python -I -B tests/test_engine.py` and `python -I -B tests/test_checkpoints.py` from the repository root for the engine and ordinary provider tests.
+
+To test Hindsight, use a Python environment with Hermes's dependencies and the Hindsight client installed. Pass the Hermes checkout and the directory containing the Hindsight plugin's `plugin.yaml`.
+
+```bash
+python -I -B tests/run_hindsight.py /path/to/hermes-agent /path/to/hindsight-integrations/hermes
+```
+
+The test creates a temporary Hermes home and synthetic sessions. It runs the Backfill command handler, Hermes memory manager, Hindsight writer and SDK with simulated version, retain and operation responses. It checks session IDs, turn fingerprints, repeat runs and the database checksum. It needs no server or API key.
 
 `tests/run_e2e.sh` runs against a real Hermes install in a throwaway `HERMES_HOME` with Holographic (`auto_extract: true`):
 
@@ -179,7 +191,7 @@ Search by meaning (`tests/questions_paraphrased.json`: 12 questions that share n
 | Facts with a vector after import | none | 11/11 |
 | Live chat, "Which code editor do I use?" (2 runs each) | *"Vim."*, *"Visual Studio Code."* (guesses) | *"Neovim."*, *"Neovim."* |
 
-Other providers, with the same 7 seeded sessions and no provider-specific code in Backfill:
+Other providers, with the same 7 seeded sessions and the default Backfill path:
 
 | Provider | How it learns | Recall before → after | Live chat after import |
 |---|---|---|---|
