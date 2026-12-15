@@ -8,6 +8,7 @@ or renamed internal shows up as a clear error instead of a broken plugin.
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -50,6 +51,7 @@ class SessionPlan:
     turns: list[Turn]
     messages: list[dict[str, Any]]
     ids: list[str] = field(default_factory=list)  # every session of a compressed conversation, root first
+    parent_session_id: str = field(default="", kw_only=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.ids:
@@ -147,13 +149,14 @@ def _compression_chains(db: Any, rows: list[dict[str, Any]]) -> tuple[dict[str, 
 def build_plan(db: Any, provider: str, imported: Iterable[str], *, since: Optional[float] = None,
                until: Optional[float] = None, limit: Optional[int] = None,
                include_sources: Iterable[str] = (), live_since: Optional[float] = None,
-               sent_turns: Iterable[str] = ()) -> Plan:
+               sent_turns: Iterable[str] = (), only_session: Optional[str] = None) -> Plan:
     """Choose the conversations to import, oldest first.
 
     ``live_since`` is when the first import into this provider started. Sessions that began after it ran with
     the provider active, so it already received their turns live; they are skipped, not sent twice.
     ``sent_turns`` holds the fingerprints of turns sent before; a turn seen again (an explicit /branch copies
-    its parent's transcript) is not sent again.
+    its parent's transcript) is not sent again. ``only_session`` selects one root before turn deduplication,
+    so an unrelated copy cannot hide an exchange when reconstructing an interrupted import.
     """
     plan = Plan(provider=provider)
     done = set(imported)
@@ -166,6 +169,8 @@ def build_plan(db: Any, provider: str, imported: Iterable[str], *, since: Option
     for row in rows:
         sid, source, started = row["id"], (row.get("source") or ""), float(row.get("started_at") or 0)
         if sid in covered:  # a later segment of a compressed conversation: read with its root
+            continue
+        if only_session is not None and sid != only_session:
             continue
         chain = chains.get(sid, [sid])
         if since is not None and started < since:
@@ -196,7 +201,8 @@ def build_plan(db: Any, provider: str, imported: Iterable[str], *, since: Option
         if not turns:
             plan.skipped_empty += 1
             continue
-        plan.sessions.append(SessionPlan(sid, source, started, turns, messages, ids=chain))
+        plan.sessions.append(SessionPlan(sid, source, started, turns, messages, ids=chain,
+                                         parent_session_id=row.get("parent_session_id") or ""))
         if limit is not None and len(plan.sessions) >= limit:
             break
     return plan
@@ -245,9 +251,30 @@ def open_manager(provider_name: str, session_id: str) -> Any:
     if not any(p.name == provider_name for p in manager.providers):
         raise BackfillError(f"Hermes refused to register provider '{provider_name}'. See agent.log.")
     # agent_context="primary": providers skip writes for cron/subagent/flush contexts.
-    manager.initialize_all(session_id, platform="cli", hermes_home=str(get_hermes_home()),
-                           agent_context="primary")
+    kwargs = dict(platform="cli", hermes_home=str(get_hermes_home()), agent_context="primary")
+    if provider_name == "hindsight" and session_id == "backfill":
+        from . import hindsight_support
+        try:
+            hindsight_support.initialize(manager, provider, session_id, **kwargs)
+        except BaseException:
+            manager.shutdown_all()
+            raise
+    else:
+        manager.initialize_all(session_id, **kwargs)
     return manager
+
+
+@contextmanager
+def import_manager(provider: str):
+    """Own one import manager through shutdown, including failures while writing a checkpoint."""
+    with ProviderWarnings(provider) as warnings:
+        manager = open_manager(provider, session_id="backfill")
+        try:
+            yield manager, warnings
+        finally:
+            start = len(warnings.records)
+            manager.shutdown_all()
+            warnings.shutdown = warnings.since(start)
 
 
 # ── provider problems ────────────────────────────────────────────────────────
@@ -270,6 +297,7 @@ class ProviderWarnings:
     def __init__(self, provider_name: str):
         import logging
         self.records: list[str] = []
+        self.shutdown: list[str] = []
         key = provider_name.lower().replace("-", "_")
         watcher = self
 

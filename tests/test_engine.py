@@ -1,10 +1,15 @@
-"""Offline tests for the import engine (no Hermes needed): python backfill/tests/test_engine.py"""
+"""Offline tests for the import engine (no Hermes needed): python tests/test_engine.py"""
+import importlib.util
 import logging
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-from backfill import engine  # noqa: E402
+root = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("backfill", root / "__init__.py")
+backfill = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = backfill
+spec.loader.exec_module(backfill)
+engine = backfill.engine
 
 
 class FakeManager:
@@ -115,6 +120,29 @@ def test_turn_pairing_keeps_final_answer_after_tool_calls():
                 {"role": "assistant", "content": "Booked."}]
     turns = engine.pair_turns(messages)
     assert [(t.user, t.assistant) for t in turns] == [("Book it", "Booked.")]
+
+
+def test_rebuild_one_root_before_deduplication():
+    class History:
+        def list_sessions_rich(self, **kwargs):
+            return [dict(id="earlier", started_at=1), dict(id="root", started_at=2, end_reason="compression"),
+                    dict(id="tip", started_at=3)]
+
+        def get_compression_chain(self, sid):
+            return ["root", "tip"]
+
+        def get_messages_as_conversation(self, sid, **kwargs):
+            assert (sid, kwargs.get("include_ancestors", False)) in (("earlier", False), ("tip", True))
+            return [dict(role="user", content="tea"), dict(role="assistant", content="yes")]
+
+    db = History()
+    ordinary = engine.build_plan(db, "fake", [])
+    assert [s.session_id for s in ordinary.sessions] == ["earlier"] and ordinary.skipped_copies == 1
+    selected = engine.build_plan(db, "fake", [], only_session="root")
+    assert [s.ids for s in selected.sessions] == [["root", "tip"]] and selected.skipped_copies == 0
+    assert not engine.build_plan(db, "fake", [], only_session="tip").sessions
+    assert not engine.build_plan(db, "fake", ["tip"], only_session="root").sessions
+    assert not engine.build_plan(db, "fake", [], only_session="root", since=3).sessions
 
 
 if __name__ == "__main__":

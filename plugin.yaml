@@ -1,6 +1,6 @@
 name: backfill
 version: 0.1.0
-description: "Switch memory providers without Hermes forgetting you: replays your past sessions into the active memory provider through the standard MemoryProvider hooks, with a dry run, resume, no double imports and a before/after recall check. Disclosure — reads state.db read-only and config.yaml; sends past user/assistant turns to the memory provider you configured (a cloud provider receives them over the network); writes only its own plugin state; the optional recall check uses your Hermes model."
+description: "Switch memory providers without Hermes forgetting you: replays your past sessions into the active memory provider with a dry run, resume, optional bounded Hindsight requests and a before/after recall check. Disclosure — reads state.db read-only and config.yaml, and loads provider settings for bounded Hindsight replay; sends past user/assistant turns to the memory provider you configured (a cloud provider receives them over the network); writes only its own plugin state; the optional recall check uses your Hermes model."
 author: wth-amna
 kind: standalone
 license: MIT
